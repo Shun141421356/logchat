@@ -4,6 +4,14 @@ import { db } from "@/db";
 import { messages, users, channels } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 import PDFDocument from "pdfkit";
+import path from "path";
+import fs from "fs";
+
+// フォントパスを解決（publicディレクトリから）
+function getFontPath(): string {
+  // Next.js API routes: process.cwd() はプロジェクトルート
+  return path.join(process.cwd(), "public", "fonts", "NotoSansJP-subset.ttf");
+}
 
 // pdfkitのBuffer出力をPromiseでラップ
 function generatePDF(
@@ -17,6 +25,9 @@ function generatePDF(
   }>
 ): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const fontPath = getFontPath();
+    const hasFont = fs.existsSync(fontPath);
+
     const doc = new PDFDocument({
       margin: 50,
       size: "A4",
@@ -26,36 +37,42 @@ function generatePDF(
       },
     });
 
+    // 日本語フォントを登録
+    if (hasFont) {
+      doc.registerFont("NotoSansJP", fontPath);
+    }
+
     const chunks: Buffer[] = [];
     doc.on("data", (chunk: Buffer) => chunks.push(chunk));
     doc.on("end", () => resolve(Buffer.concat(chunks)));
     doc.on("error", reject);
 
-    // 日本語フォント: pdfkitはデフォルトでラテン文字のみ
-    // 日本語はUnicode対応のためHelveticaではなくフォント登録が必要だが
-    // Vercelサーバーにフォントファイルがないため、代わりに日本語をエスケープして表示
-    // → 実用的な解決策: 日本語テキストをそのまま渡す (pdfkitはUTF-8対応、表示はフォント依存)
+    const pageWidth = doc.page.width - 100; // margins (50 each side)
 
-    const pageWidth = doc.page.width - 100; // margins
+    // フォントを設定するヘルパー
+    const setFont = (size: number, color: string) => {
+      if (hasFont) {
+        doc.font("NotoSansJP").fontSize(size).fillColor(color);
+      } else {
+        doc.font("Helvetica").fontSize(size).fillColor(color);
+      }
+    };
 
     // ヘッダー
-    doc
-      .fontSize(20)
-      .fillColor("#1a1a2e")
-      .text(`# ${channelName}`, 50, 50);
+    setFont(18, "#1a1a2e");
+    doc.text(`# ${channelName}`, 50, 50);
+
+    setFont(9, "#666666");
+    doc.text(`エクスポート日時: ${new Date().toLocaleString("ja-JP")}`, 50, 78);
 
     doc
-      .fontSize(10)
-      .fillColor("#666666")
-      .text(`エクスポート日時: ${new Date().toLocaleString("ja-JP")}`, 50, 80);
-
-    doc
-      .moveTo(50, 100)
-      .lineTo(doc.page.width - 50, 100)
+      .moveTo(50, 98)
+      .lineTo(doc.page.width - 50, 98)
       .strokeColor("#e0e0e0")
+      .lineWidth(0.5)
       .stroke();
 
-    doc.moveDown(2);
+    doc.y = 108;
 
     // メッセージを順に描画
     for (const msg of msgs) {
@@ -68,124 +85,132 @@ function generatePDF(
         minute: "2-digit",
       });
 
-      // ユーザー名 + 日時
-      doc
-        .fontSize(9)
-        .fillColor("#4a4a8a")
-        .text(`${msg.username || "Unknown"}  ${dateStr}`, {
-          continued: false,
-        });
+      // ページ境界チェック（ヘッダー部分のため余裕を持たせる）
+      if (doc.y > doc.page.height - 120) {
+        doc.addPage();
+      }
 
-      // コンテンツをパース
+      // ユーザー名 + 日時
+      setFont(8, "#4a4a8a");
+      doc.text(`${msg.username || "Unknown"}  ${dateStr}`, 50, doc.y, {
+        width: pageWidth,
+      });
+
+      // コンテンツ
       const content = msg.content || "";
       if (content.trim()) {
-        renderContent(doc, content, pageWidth);
+        renderContent(doc, content, pageWidth, hasFont);
       }
 
       // 画像
       if (msg.imageUrl) {
         try {
-          // data:image/xxx;base64,... から base64部分を取得
           const match = msg.imageUrl.match(/^data:image\/(\w+);base64,(.+)$/);
           if (match) {
             const imageBuffer = Buffer.from(match[2], "base64");
-            const maxWidth = Math.min(400, pageWidth);
+            const maxWidth = Math.min(380, pageWidth);
 
-            // 画像が次のページに収まるか確認
             if (doc.y + 220 > doc.page.height - 50) {
               doc.addPage();
             }
 
-            doc.image(imageBuffer, {
+            doc.image(imageBuffer, 50, doc.y, {
               fit: [maxWidth, 200],
             });
-            doc.moveDown(0.5);
+            doc.y += 8;
           }
         } catch {
-          doc.fontSize(9).fillColor("#999999").text("[画像を読み込めませんでした]");
+          setFont(8, "#999999");
+          doc.text("[画像を読み込めませんでした]", 50, doc.y, { width: pageWidth });
         }
       }
 
-      // メッセージ間の区切り線
-      doc.moveDown(0.3);
-      doc
-        .moveTo(50, doc.y)
-        .lineTo(doc.page.width - 50, doc.y)
-        .strokeColor("#f0f0f0")
-        .stroke();
-      doc.moveDown(0.5);
-
-      // ページ境界チェック
-      if (doc.y > doc.page.height - 100) {
-        doc.addPage();
+      // 区切り線
+      doc.y += 4;
+      if (doc.y < doc.page.height - 60) {
+        doc
+          .moveTo(50, doc.y)
+          .lineTo(doc.page.width - 50, doc.y)
+          .strokeColor("#f0f0f0")
+          .lineWidth(0.3)
+          .stroke();
       }
+      doc.y += 6;
     }
 
     doc.end();
   });
 }
 
-function renderContent(doc: PDFKit.PDFDocument, content: string, pageWidth: number) {
-  // コードブロックとスポイラーをパース
+function renderContent(
+  doc: PDFKit.PDFDocument,
+  content: string,
+  pageWidth: number,
+  hasFont: boolean
+) {
+  const setFont = (size: number, color: string, mono = false) => {
+    if (mono) {
+      doc.font("Courier").fontSize(size).fillColor(color);
+    } else if (hasFont) {
+      doc.font("NotoSansJP").fontSize(size).fillColor(color);
+    } else {
+      doc.font("Helvetica").fontSize(size).fillColor(color);
+    }
+  };
+
   const parts = splitContent(content);
 
   for (const part of parts) {
+    if (doc.y > doc.page.height - 80) {
+      doc.addPage();
+    }
+
     if (part.type === "code") {
-      // コードブロック
-      const codeY = doc.y;
-      doc
-        .rect(50, codeY, pageWidth, getTextHeight(doc, part.text, pageWidth - 20, 8) + 16)
-        .fill("#f5f5f5")
-        .fillColor("#f5f5f5");
+      // コードブロック背景
+      const codeText = part.text;
+      const lineCount = codeText.split("\n").length;
+      const blockHeight = lineCount * 11 + (part.lang ? 18 : 8);
 
-      doc
-        .fontSize(8)
-        .fillColor("#333333")
-        .text(part.lang ? `[${part.lang}]` : "", 58, codeY + 4, { width: pageWidth - 20 });
+      // ページをまたぐ場合は改ページ
+      if (doc.y + blockHeight > doc.page.height - 50) {
+        doc.addPage();
+      }
 
+      const startY = doc.y;
       doc
-        .fontSize(8)
-        .fillColor("#333333")
-        .font("Courier")
-        .text(part.text, 58, doc.y, { width: pageWidth - 20 });
+        .rect(50, startY, pageWidth, blockHeight + 4)
+        .fillColor("#f4f4f8")
+        .fill();
 
-      doc.font("Helvetica");
-      doc.moveDown(0.5);
+      doc.y = startY + 4;
+
+      if (part.lang) {
+        setFont(7, "#6666aa");
+        doc.text(part.lang, 58, doc.y, { width: pageWidth - 16 });
+      }
+
+      setFont(8, "#2d2d4e", true);
+      doc.text(codeText, 58, doc.y, { width: pageWidth - 16 });
+
+      doc.y += 6;
+
     } else if (part.type === "spoiler") {
-      // スポイラー
-      doc
-        .fontSize(9)
-        .fillColor("#b45309")
-        .text(`▼ ${part.title}`, { oblique: true });
+      // スポイラーブロック
+      setFont(9, "#b45309");
+      doc.text(`▼ ${part.title || "スポイラー"}`, 50, doc.y, { width: pageWidth });
 
-      doc
-        .fontSize(9)
-        .fillColor("#78350f")
-        .text(part.text, { indent: 10, width: pageWidth - 10 });
+      setFont(9, "#78350f");
+      doc.text(part.text, 60, doc.y, { width: pageWidth - 10 });
+      doc.y += 3;
 
-      doc.moveDown(0.3);
     } else {
-      // 通常テキスト
-      doc
-        .fontSize(10)
-        .fillColor("#1a1a1a")
-        .font("Helvetica")
-        .text(part.text, { width: pageWidth });
-
-      doc.moveDown(0.2);
+      // 通常テキスト（インラインコード除去）
+      const cleaned = part.text.replace(/`([^`]+)`/g, "[$1]");
+      setFont(10, "#1a1a1a");
+      doc.text(cleaned, 50, doc.y, { width: pageWidth });
+      doc.y += 2;
     }
   }
-}
-
-function getTextHeight(
-  doc: PDFKit.PDFDocument,
-  text: string,
-  width: number,
-  fontSize: number
-): number {
-  // 行数から高さを概算
-  const lines = text.split("\n").length;
-  return lines * (fontSize + 2);
 }
 
 interface ContentPart {
@@ -197,17 +222,10 @@ interface ContentPart {
 
 function splitContent(content: string): ContentPart[] {
   const parts: ContentPart[] = [];
-  const regex = /```(\w+)?\n([\s\S]*?)```|```spoiler ([^\n]*)\n([\s\S]*?)```/g;
+  const allMatches: Array<{ index: number; end: number; part: ContentPart }> = [];
 
-  let lastIndex = 0;
-  let match;
-
-  // スポイラーを先に処理
   const spoilerRegex = /```spoiler ([^\n]*)\n([\s\S]*?)```/g;
   const codeRegex = /```(\w*)\n([\s\S]*?)```/g;
-
-  // 全体を一度スキャン
-  const allMatches: Array<{ index: number; end: number; part: ContentPart }> = [];
 
   let m: RegExpExecArray | null;
 
@@ -224,7 +242,6 @@ function splitContent(content: string): ContentPart[] {
   }
 
   while ((m = codeRegex.exec(content)) !== null) {
-    // スポイラーと重複しないか確認
     const overlaps = allMatches.some(
       (am) => m!.index >= am.index && m!.index < am.end
     );
@@ -241,10 +258,9 @@ function splitContent(content: string): ContentPart[] {
     }
   }
 
-  // インデックス順にソート
   allMatches.sort((a, b) => a.index - b.index);
 
-  lastIndex = 0;
+  let lastIndex = 0;
   for (const am of allMatches) {
     if (am.index > lastIndex) {
       const textBefore = content.slice(lastIndex, am.index).trim();
@@ -279,7 +295,6 @@ export async function GET(
 
   const { channelId } = await params;
 
-  // チャンネル名を取得
   const [channel] = await db
     .select({ name: channels.name })
     .from(channels)
@@ -290,7 +305,6 @@ export async function GET(
     return NextResponse.json({ error: "チャンネルが見つかりません" }, { status: 404 });
   }
 
-  // メッセージを取得（全件）
   const msgs = await db
     .select({
       id: messages.id,
