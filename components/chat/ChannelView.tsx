@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState, useCallback } from "react";
-import { Hash, Archive, Menu } from "lucide-react";
+import { Hash, Archive, Menu, Download } from "lucide-react";
 import { MessageItem } from "./MessageItem";
 import { MessageInput } from "./MessageInput";
 import { cn } from "@/lib/utils";
@@ -27,6 +27,7 @@ interface ChannelViewProps {
 export function ChannelView({ channelId, channelName, isArchived, onOpenSidebar, isDesktop }: ChannelViewProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const pollRef = useRef<NodeJS.Timeout | null>(null);
   const lastCountRef = useRef(0);
@@ -89,6 +90,28 @@ export function ChannelView({ channelId, channelName, isArchived, onOpenSidebar,
     lastCountRef.current -= 1;
   };
 
+  const handleExportPDF = async () => {
+    setExporting(true);
+    try {
+      const res = await fetch(`/api/channels/${channelId}/export-pdf`);
+      if (!res.ok) throw new Error("export failed");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const filename = `logchat-${channelName}-${new Date().toISOString().slice(0, 10)}.pdf`;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {
+      alert("PDFの生成に失敗しました");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleEdit = (messageId: string, newContent: string) => {
     setMessages((prev) =>
       prev.map((m) =>
@@ -117,6 +140,17 @@ export function ChannelView({ channelId, channelName, isArchived, onOpenSidebar,
             アーカイブ済み
           </span>
         )}
+        <div className="ml-auto flex-shrink-0">
+          <button
+            onClick={handleExportPDF}
+            disabled={exporting || messages.length === 0}
+            title="PDFでエクスポート"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs text-white/50 hover:text-white/80 hover:bg-white/10 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+          >
+            <Download className={cn("w-3.5 h-3.5", exporting && "animate-bounce")} />
+            {isDesktop && <span>PDF</span>}
+          </button>
+        </div>
       </div>
 
       {/* メッセージ一覧 */}
