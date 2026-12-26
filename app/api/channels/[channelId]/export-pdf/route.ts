@@ -90,6 +90,22 @@ function generatePDF(
         doc.addPage();
       }
 
+      // 本文なしで画像だけのメッセージは、見出しと画像を同じページに置く
+      if (msg.imageUrl && !(msg.content || "").trim()) {
+        const mm = msg.imageUrl.match(/^data:image\/(\w+);base64,(.+)$/);
+        if (mm) {
+          try {
+            const im = (doc as unknown as {
+              openImage: (src: Buffer) => { width: number; height: number };
+            }).openImage(Buffer.from(mm[2], "base64"));
+            const sc = Math.min(Math.min(pageWidth, 460) / im.width, (doc.page.height - 200) / im.height, 1);
+            if (doc.y + 16 + im.height * sc > doc.page.height - 50) doc.addPage();
+          } catch {
+            /* 画像エラーは後段で処理 */
+          }
+        }
+      }
+
       // ユーザー名 + 日時
       setFont(8, "#4a4a8a");
       doc.text(`${msg.username || "Unknown"}  ${dateStr}`, 50, doc.y, {
@@ -108,16 +124,24 @@ function generatePDF(
           const match = msg.imageUrl.match(/^data:image\/(\w+);base64,(.+)$/);
           if (match) {
             const imageBuffer = Buffer.from(match[2], "base64");
-            const maxWidth = Math.min(380, pageWidth);
+            // 実寸を測って縮小率を決める（高さを自前で管理して重なりを防ぐ）
+            const img = (doc as unknown as {
+              openImage: (src: Buffer) => { width: number; height: number };
+            }).openImage(imageBuffer);
+            const maxW = Math.min(pageWidth, 460);
+            const maxH = doc.page.height - 100 - 100; // 1ページに必ず収まる高さ
+            const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+            const w = img.width * scale;
+            const h = img.height * scale;
 
-            if (doc.y + 220 > doc.page.height - 50) {
+            doc.y += 4;
+            if (doc.y + h > doc.page.height - 50) {
               doc.addPage();
             }
 
-            doc.image(imageBuffer, 50, doc.y, {
-              fit: [maxWidth, 200],
-            });
-            doc.y += 8;
+            const imgY = doc.y;
+            doc.image(imageBuffer, 50, imgY, { width: w, height: h });
+            doc.y = imgY + h + 8; // 画像の下端まで確実に送る
           }
         } catch {
           setFont(8, "#999999");
@@ -168,31 +192,41 @@ function renderContent(
     if (part.type === "code") {
       // コードブロック背景
       const codeText = part.text;
-      const lineCount = codeText.split("\n").length;
-      const blockHeight = lineCount * 11 + (part.lang ? 18 : 8);
+      const innerWidth = pageWidth - 16;
 
-      // ページをまたぐ場合は改ページ
-      if (doc.y + blockHeight > doc.page.height - 50) {
+      // 折り返しを含めた実際の高さを測る
+      setFont(8, "#2d2d4e", true);
+      const textH = doc.heightOfString(codeText, { width: innerWidth });
+      const langH = part.lang ? 10 : 0;
+      const blockHeight = textH + langH + 10;
+      const pageBottom = doc.page.height - 50;
+      const fitsOnePage = blockHeight <= pageBottom - 50;
+
+      // 1ページに収まるなら、はみ出す前に改ページ
+      if (fitsOnePage && doc.y + blockHeight > pageBottom) {
         doc.addPage();
       }
 
       const startY = doc.y;
-      doc
-        .rect(50, startY, pageWidth, blockHeight + 4)
-        .fillColor("#f4f4f8")
-        .fill();
+      if (fitsOnePage) {
+        doc
+          .rect(50, startY, pageWidth, blockHeight)
+          .fillColor("#f4f4f8")
+          .fill();
+      }
 
-      doc.y = startY + 4;
-
+      let cursorY = startY + 5;
       if (part.lang) {
         setFont(7, "#6666aa");
-        doc.text(part.lang, 58, doc.y, { width: pageWidth - 16 });
+        doc.text(part.lang, 58, cursorY, { width: innerWidth });
+        cursorY += langH;
       }
 
       setFont(8, "#2d2d4e", true);
-      doc.text(codeText, 58, doc.y, { width: pageWidth - 16 });
+      doc.text(codeText, 58, cursorY, { width: innerWidth });
 
-      doc.y += 6;
+      // 長すぎて複数ページに渡る場合はflow後のyをそのまま使う
+      doc.y = fitsOnePage ? startY + blockHeight + 6 : doc.y + 6;
 
     } else if (part.type === "spoiler") {
       // スポイラーブロック
